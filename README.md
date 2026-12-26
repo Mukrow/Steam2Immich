@@ -23,7 +23,7 @@ modified.
 ## Requirements
 
 - Python 3.12+
-- Immich v3
+- Immich v4
 - An Immich API key
 
 Install for local CLI usage:
@@ -69,8 +69,14 @@ STEAM2IMMICH_LOG_LEVEL=INFO
 
 `STEAM2IMMICH_STEAM_USER_ID` is required. Non-dry-run uploads also require
 `STEAM2IMMICH_IMMICH_BASE_URL` and `STEAM2IMMICH_IMMICH_API_KEY`.
-Non-dry-run uploads verify the Immich server version before discovery and stop
-early unless the server reports Immich v3.
+Live runs require Immich 4.x. The CLI checks the server version before opening
+the upload database, auditing state, or scanning Steam. Other major versions
+and failed version checks stop the run with exit code 2. Dry runs skip Immich
+and the upload database.
+
+When upgrading an existing Immich library to v4, keep your current output
+directory and `upload_state.sqlite`. No local database migration or new API
+key permissions are needed.
 
 Required Immich API key permissions:
 
@@ -215,10 +221,19 @@ current target album and tag set. Completed assets are skipped. Incomplete
 album/tag follow-ups are retried on later runs without uploading the image
 again.
 
+Steam2Immich checks each album and tag assignment in a batch. An asset already
+in the album or already tagged counts as complete. Failed or unconfirmed
+assignments get one individual retry. If that fails, the CLI logs a warning
+and keeps the affected step pending. A later run may reapply the full tag set
+because tag completion is tracked for the set as a whole.
+
 Set `STEAM2IMMICH_AUDIT_STATE=true` or pass `--audit-state` to verify local
 state against Immich before scanning Steam files. The audit removes records for
 assets that no longer exist in Immich, marks missing album/tag follow-ups as
 pending, and marks pending follow-ups complete when Immich already has them.
+The audit checks **all local records**, including previously completed ones.
+`--app-id` and `--limit` only apply to the subsequent import. A live audit
+continues into uploads. A dry run skips the audit.
 
 Set `STEAM2IMMICH_UPLOAD_WORKERS` or pass `--upload-workers` to upload multiple
 new assets concurrently. The default is `1`. Start with a small value such as

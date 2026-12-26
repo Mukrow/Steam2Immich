@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import requests
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import requests
 
 from .models import ScreenshotCandidate
 
@@ -51,8 +53,8 @@ class ImmichClient:
         self._tag_cache: dict[str, str] = {}
         self._tag_cache_loaded = False
 
-    def require_v3(self) -> None:
-        """Verify the connected Immich server is running v3."""
+    def require_v4(self) -> None:
+        """Verify the connected Immich server is running v4."""
 
         try:
             response = self.session.get(self._url("/server/version"), timeout=self.timeout)
@@ -63,10 +65,9 @@ class ImmichClient:
         if not isinstance(payload, dict):
             raise ImmichClientError(f"Server version response was not an object: {payload}")
 
-        major = _major_version(payload)
-        if major != 3:
+        if not _is_v4(payload):
             raise ImmichClientError(
-                f"Unsupported Immich server version {payload}; steam2immich requires Immich v3"
+                f"Unsupported Immich server version {payload}. steam2immich requires Immich v4"
             )
 
     def upload_asset(self, candidate: ScreenshotCandidate, device_asset_id: str) -> UploadResult:
@@ -127,24 +128,14 @@ class ImmichClient:
     def add_asset_to_album(self, album_id: str, asset_id: str) -> None:
         """Add one uploaded asset to an Immich album."""
 
-        self.add_assets_to_album(album_id, [asset_id])
+        failures = self.add_assets_to_album(album_id, [asset_id])
+        if asset_id in failures:
+            raise ImmichClientError(f"Album assignment failed for {asset_id}: {failures[asset_id]}")
 
-    def add_assets_to_album(self, album_id: str, asset_ids: list[str]) -> None:
-        """Add uploaded assets to an Immich album."""
+    def add_assets_to_album(self, album_id: str, asset_ids: list[str]) -> dict[str, str]:
+        """Return errors keyed by asset ID for unconfirmed album assignments."""
 
-        if not asset_ids:
-            return
-
-        try:
-            response = self.session.put(
-                self._url(f"/albums/{album_id}/assets"),
-                json={"ids": asset_ids},
-                timeout=self.timeout,
-            )
-        except requests.RequestException as error:
-            raise ImmichClientError(f"Immich add assets to album request failed: {error}") from error
-
-        self._raise_for_status(response, "add assets to album")
+        return self._assign_assets(f"/albums/{album_id}/assets", asset_ids)
 
     def get_asset(self, asset_id: str) -> dict[str, Any] | None:
         """Return one Immich asset, or None when it no longer exists."""
@@ -175,17 +166,17 @@ class ImmichClient:
         return asset_id in self._album_asset_ids(album_id)
 
     def _album_asset_ids(self, album_id: str) -> set[str]:
-        """Return all asset IDs in an album using Immich v3 metadata search."""
+        """Return all asset IDs in an album using Immich v4 metadata search."""
 
         if album_id in self._album_membership_cache:
             return self._album_membership_cache[album_id]
 
         asset_ids: set[str] = set()
-        page: int | None = 1
+        cursor = None
+        seen_cursors: set[str] = set()
         logger.info("Loading Immich album membership album_id=%s", album_id)
-        while page is not None:
-            current_page = page
-            payload = self._search_album_assets_page(album_id, page)
+        while True:
+            payload = self._search_album_assets_page(album_id, cursor)
             assets = payload.get("assets")
             if not isinstance(assets, dict):
                 raise ImmichClientError(
@@ -199,18 +190,25 @@ class ImmichClient:
                 )
 
             for item in items:
-                if isinstance(item, dict):
-                    item_id = item.get("id")
-                    if isinstance(item_id, str) and item_id:
-                        asset_ids.add(item_id)
+                item_id = item.get("id") if isinstance(item, dict) else None
+                if not isinstance(item_id, str) or not item_id.strip():
+                    raise ImmichClientError(f"Invalid asset in search results for album {album_id!r}")
+                asset_ids.add(item_id)
 
             logger.info(
                 "Loading Immich album membership album_id=%s page=%s assets_so_far=%d",
                 album_id,
-                current_page,
+                len(seen_cursors) + 1,
                 len(asset_ids),
             )
-            page = _next_search_page(assets.get("nextPage"))
+            if "nextCursor" not in assets:
+                raise ImmichClientError(f"Missing nextCursor for album {album_id!r}")
+            cursor = assets["nextCursor"]
+            if cursor is None:
+                break
+            if not isinstance(cursor, str) or not cursor.strip() or cursor in seen_cursors:
+                raise ImmichClientError(f"Invalid or repeated nextCursor for album {album_id!r}")
+            seen_cursors.add(cursor)
 
         self._album_membership_cache[album_id] = asset_ids
         logger.info(
@@ -220,17 +218,19 @@ class ImmichClient:
         )
         return asset_ids
 
-    def _search_album_assets_page(self, album_id: str, page: int) -> dict[str, Any]:
+    def _search_album_assets_page(self, album_id: str, cursor: str | None) -> dict[str, Any]:
         """Fetch one page of assets scoped to an Immich album."""
 
+        query: dict[str, Any] = {
+            "filter": {"albumIds": {"any": [album_id]}},
+            "size": ALBUM_SEARCH_PAGE_SIZE,
+        }
+        if cursor is not None:
+            query["cursor"] = cursor
         try:
             response = self.session.post(
                 self._url("/search/metadata"),
-                json={
-                    "albumIds": [album_id],
-                    "page": page,
-                    "size": ALBUM_SEARCH_PAGE_SIZE,
-                },
+                json=query,
                 timeout=self.timeout,
             )
         except requests.RequestException as error:
@@ -290,33 +290,28 @@ class ImmichClient:
         return self._tag_cache.get(normalized)
 
     def create_tag(self, name: str) -> str:
-        """Create a new Immich tag and return its ID."""
+        """Upsert a complete tag path, creating missing parents on the server."""
 
+        path = _normalize_tag_name(name)
         try:
-            response = self.session.post(
+            response = self.session.put(
                 self._url("/tags"),
-                json={"name": name},
+                json={"tags": [path]},
                 timeout=self.timeout,
             )
         except requests.RequestException as error:
-            raise ImmichClientError(f"Immich create tag request failed: {error}") from error
+            raise ImmichClientError(f"Immich upsert tag request failed: {error}") from error
 
-        if _is_existing_tag_response(response):
-            self._refresh_tag_cache(force=True)
-            tag_id = self.get_tag(name)
-            if tag_id is not None:
-                return tag_id
-            raise ImmichClientError(
-                f"Immich reported tag {name!r} already exists, but it was not returned by list tags"
-            )
-
-        payload = self._json_response(response, "create tag")
-        tag_id = payload.get("id")
-        if not tag_id:
-            raise ImmichClientError(f"Create tag response did not include an id: {payload}")
-
-        self._tag_cache[_normalize_tag_name(name)] = str(tag_id)
-        return str(tag_id)
+        payload = self._json_response(response, "upsert tag")
+        if isinstance(payload, list):
+            for tag in payload:
+                if not isinstance(tag, dict) or tag.get("value") != path:
+                    continue
+                tag_id = tag.get("id")
+                if isinstance(tag_id, str) and tag_id.strip():
+                    self._tag_cache[path] = tag_id
+                    return tag_id
+        raise ImmichClientError(f"Upsert response did not include an ID for tag {path!r}")
 
     def get_or_create_tag(self, name: str) -> str:
         """Return an existing tag ID by name, or create the tag."""
@@ -329,24 +324,55 @@ class ImmichClient:
     def tag_asset(self, tag_id: str, asset_id: str) -> None:
         """Apply one tag to one uploaded asset."""
 
-        self.tag_assets(tag_id, [asset_id])
+        failures = self.tag_assets(tag_id, [asset_id])
+        if asset_id in failures:
+            raise ImmichClientError(f"Tag assignment failed for {asset_id}: {failures[asset_id]}")
 
-    def tag_assets(self, tag_id: str, asset_ids: list[str]) -> None:
-        """Apply one tag to uploaded assets."""
+    def tag_assets(self, tag_id: str, asset_ids: list[str]) -> dict[str, str]:
+        """Return errors keyed by asset ID for unconfirmed tag assignments."""
+
+        return self._assign_assets(f"/tags/{tag_id}/assets", asset_ids)
+
+    def _assign_assets(self, path: str, asset_ids: list[str]) -> dict[str, str]:
+        """Check each result, even when Immich returns HTTP 200 for the batch."""
 
         if not asset_ids:
-            return
+            return {}
 
         try:
             response = self.session.put(
-                self._url(f"/tags/{tag_id}/assets"),
+                self._url(path),
                 json={"ids": asset_ids},
                 timeout=self.timeout,
             )
         except requests.RequestException as error:
-            raise ImmichClientError(f"Immich tag assets request failed: {error}") from error
+            raise ImmichClientError(f"Immich assignment request failed: {error}") from error
 
-        self._raise_for_status(response, "tag assets")
+        results = self._json_response(response, "assign assets")
+        if not isinstance(results, list):
+            raise ImmichClientError("Assignment response was not a list")
+
+        failures = dict.fromkeys(asset_ids, "missing result")
+        seen: set[str] = set()
+        for result in results:
+            if not isinstance(result, dict):
+                continue
+            asset_id = result.get("id")
+            if not isinstance(asset_id, str):
+                continue
+            if asset_id in seen:
+                failures[asset_id] = "multiple results for the same asset"
+                continue
+            if asset_id not in failures:
+                continue
+            seen.add(asset_id)
+            success = result.get("success")
+            error = result.get("error")
+            if (success is True and error is None) or (success is False and error == "duplicate"):
+                del failures[asset_id]
+            else:
+                failures[asset_id] = error if isinstance(error, str) and error else "invalid result"
+        return failures
 
     def _list_albums(self) -> list[dict[str, Any]]:
         """Fetch albums visible to the API key owner."""
@@ -374,18 +400,12 @@ class ImmichClient:
             raise ImmichClientError(f"List tags response was not a list: {payload}")
         return [tag for tag in payload if isinstance(tag, dict)]
 
-    def _refresh_tag_cache(self, force: bool = False) -> None:
+    def _refresh_tag_cache(self) -> None:
         """Load Immich tags into the local name-to-ID cache."""
-
-        if self._tag_cache_loaded and not force:
-            return
-
-        if force:
-            self._tag_cache.clear()
 
         for tag in self._list_tags():
             tag_id = tag.get("id")
-            if not tag_id:
+            if not isinstance(tag_id, str) or not tag_id.strip():
                 continue
 
             for tag_name in _tag_name_candidates(tag):
@@ -460,54 +480,25 @@ def _normalize_base_url(base_url: str) -> str:
 def _tag_name_candidates(tag: dict[str, Any]) -> list[str]:
     """Return possible names for a tag from known Immich response shapes."""
 
-    candidates: list[str] = []
-    for key in ("path", "fullPath", "fullName", "name", "value"):
+    # In v4 "name" is only the leaf. Never alias Other/Steam to the root Steam tag.
+    for key in ("value", "path", "fullPath", "fullName"):
         value = tag.get(key)
         if isinstance(value, str) and value:
-            candidates.append(value)
+            return [value]
 
+    name = tag.get("name")
+    if not isinstance(name, str) or not name:
+        return []
     parent = tag.get("parent")
-    tag_name = tag.get("name")
-    if isinstance(parent, dict) and isinstance(tag_name, str) and tag_name:
-        parent_names = _tag_name_candidates(parent)
-        candidates.extend(f"{parent_name}/{tag_name}" for parent_name in parent_names)
-
-    return candidates
+    if isinstance(parent, dict):
+        return [f"{prefix}/{name}" for prefix in _tag_name_candidates(parent)]
+    return [] if tag.get("parentId") else [name]
 
 
 def _normalize_tag_name(name: str) -> str:
     """Normalize tag names for exact cache lookup while preserving case."""
 
     return "/".join(part.strip() for part in name.strip().split("/") if part.strip())
-
-
-def _next_search_page(next_page: Any) -> int | None:
-    """Normalize Immich search pagination values to the numeric API input."""
-
-    if next_page in (None, ""):
-        return None
-    if isinstance(next_page, int):
-        return next_page
-    if isinstance(next_page, str) and next_page.isdigit():
-        return int(next_page)
-    raise ImmichClientError(f"Search metadata response had invalid nextPage: {next_page!r}")
-
-
-def _is_existing_tag_response(response: requests.Response) -> bool:
-    if response.status_code != 400:
-        return False
-
-    try:
-        payload = response.json()
-    except ValueError:
-        payload = response.text
-
-    if isinstance(payload, dict):
-        message = payload.get("message", "")
-    else:
-        message = str(payload)
-
-    return "already exists" in str(message).lower()
 
 
 def _is_missing_asset_response(response: requests.Response) -> bool:
@@ -533,23 +524,17 @@ def _response_message(response: requests.Response) -> str:
     return str(payload)
 
 
-def _major_version(payload: dict[str, Any]) -> int | None:
-    """Extract Immich's major version from known version response shapes."""
+def _is_v4(payload: dict[str, Any]) -> bool:
+    """Prefer the server's major field and accept an explicit v4 version string."""
 
-    major = payload.get("major")
-    if isinstance(major, int):
-        return major
-    if isinstance(major, str) and major.isdigit():
-        return int(major)
+    if "major" in payload:
+        major = payload["major"]
+        return (isinstance(major, int) and major == 4) or major == "4"
 
     version = payload.get("version")
-    if isinstance(version, str):
-        normalized = version.lstrip("v")
-        first_part = normalized.split(".", 1)[0]
-        if first_part.isdigit():
-            return int(first_part)
-
-    return None
+    return isinstance(version, str) and re.fullmatch(
+        r"v?4(?:\.[0-9]+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version
+    ) is not None
 
 
 def _file_created_at(path: Path, candidate: ScreenshotCandidate) -> str:

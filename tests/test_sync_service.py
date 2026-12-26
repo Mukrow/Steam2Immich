@@ -1,18 +1,26 @@
 import logging
 from pathlib import Path
 
+import pytest
+from conftest import FakeResponse, FakeSession
+
 from steam2immich import sync_service
 from steam2immich.config import Config
-from steam2immich.immich_client import ImmichClientError, UploadResult, build_device_asset_id
-from steam2immich.immich_client import tag_names_for_candidate
+from steam2immich.immich_client import (
+    ImmichClient,
+    ImmichClientError,
+    UploadResult,
+    build_device_asset_id,
+    tag_names_for_candidate,
+)
 from steam2immich.models import ScreenshotCandidate, SyncSummary
 from steam2immich.sync_service import (
-    _add_tags,
     _discover_candidates,
     _run_uploads,
     _upload_candidate,
     run_sync,
 )
+from steam2immich.upload_state import UploadState
 
 
 def _config(tmp_path, steam_root: Path, **overrides) -> Config:
@@ -45,9 +53,14 @@ def test_run_sync_returns_error_when_steam_user_id_is_missing(tmp_path, steam_ro
     assert run_sync(config) == 2
 
 
-def test_run_sync_dry_run_writes_report(tmp_path, steam_root, capsys) -> None:
+def test_run_sync_dry_run_writes_report(tmp_path, steam_root, capsys, monkeypatch) -> None:
     # A dry run should complete without Immich credentials and write a CSV report.
-    config = _config(tmp_path, steam_root, dry_run=True)
+    def unexpected_call(*args):
+        raise AssertionError("Dry run accessed Immich or SQLite")
+
+    monkeypatch.setattr(sync_service, "ImmichClient", unexpected_call)
+    monkeypatch.setattr(sync_service, "UploadState", unexpected_call)
+    config = _config(tmp_path, steam_root, dry_run=True, audit_state=True)
 
     assert run_sync(config) == 0
 
@@ -64,7 +77,7 @@ def test_run_sync_upload_requires_immich_config(tmp_path, steam_root) -> None:
 
 
 def test_run_sync_validates_immich_before_discovery(tmp_path, steam_root, monkeypatch) -> None:
-    # Non-dry-run sync should verify Immich v3 before doing Steam discovery work.
+    # Non-dry-run sync should verify Immich v4 before doing Steam discovery work.
     fake_client = FakeImmichClient()
     monkeypatch.setattr(sync_service, "ImmichClient", lambda *_args: fake_client)
     monkeypatch.setattr(
@@ -91,11 +104,11 @@ def test_run_sync_validates_immich_before_discovery(tmp_path, steam_root, monkey
     assert fake_client.version_checked is True
 
 
-def test_run_sync_returns_error_for_non_v3_immich(
+def test_run_sync_returns_error_for_non_v4_immich(
     tmp_path, steam_root, monkeypatch
 ) -> None:
     # Unsupported Immich versions should fail closed before discovery.
-    fake_client = FakeImmichClient(version_error=ImmichClientError("requires Immich v3"))
+    fake_client = FakeImmichClient(version_error=ImmichClientError("requires Immich v4"))
     monkeypatch.setattr(sync_service, "ImmichClient", lambda *_args: fake_client)
     monkeypatch.setattr(
         sync_service,
@@ -106,6 +119,7 @@ def test_run_sync_returns_error_for_non_v3_immich(
     config = _config(
         tmp_path,
         steam_root,
+        audit_state=True,
         dry_run=False,
         immich_base_url="https://immich.example",
         immich_api_key="key",
@@ -113,6 +127,7 @@ def test_run_sync_returns_error_for_non_v3_immich(
 
     assert run_sync(config) == 2
     assert fake_client.version_checked is True
+    assert not (tmp_path / "upload_state.sqlite").exists()
 
 
 def test_run_sync_audits_state_before_discovery(tmp_path, steam_root, monkeypatch) -> None:
@@ -267,7 +282,7 @@ class FakeImmichClient:
         self.tagged_assets: list[tuple[str, str]] = []
         self.tagged_asset_batches: list[tuple[str, list[str]]] = []
 
-    def require_v3(self) -> None:
+    def require_v4(self) -> None:
         self.version_checked = True
         if self.version_error is not None:
             raise self.version_error
@@ -286,12 +301,16 @@ class FakeImmichClient:
     def add_asset_to_album(self, album_id: str, asset_id: str) -> None:
         self.add_assets_to_album(album_id, [asset_id])
 
-    def add_assets_to_album(self, album_id: str, asset_ids: list[str]) -> None:
+    def add_assets_to_album(self, album_id: str, asset_ids: list[str]) -> dict[str, str]:
         if self.album_error is not None:
             raise self.album_error
         self.added_album_batches.append((album_id, asset_ids))
         for asset_id in asset_ids:
             self.added_albums.append((album_id, asset_id))
+        return {}
+
+    def get_or_create_tag(self, name: str) -> str:
+        return self.get_tag(name) or self.create_tag(name)
 
     def get_tag(self, name: str) -> str | None:
         return self.tags.get(name)
@@ -304,12 +323,13 @@ class FakeImmichClient:
     def tag_asset(self, tag_id: str, asset_id: str) -> None:
         self.tag_assets(tag_id, [asset_id])
 
-    def tag_assets(self, tag_id: str, asset_ids: list[str]) -> None:
+    def tag_assets(self, tag_id: str, asset_ids: list[str]) -> dict[str, str]:
         if self.tag_error is not None:
             raise self.tag_error
         self.tagged_asset_batches.append((tag_id, asset_ids))
         for asset_id in asset_ids:
             self.tagged_assets.append((tag_id, asset_id))
+        return {}
 
 
 def test_upload_candidate_skips_completed_locally_recorded_asset(
@@ -381,7 +401,7 @@ def test_upload_candidate_uploads_when_not_known_locally(
 def test_upload_candidate_records_duplicate_upload_as_skipped(
     tmp_path, steam_root, candidate_factory, monkeypatch
 ) -> None:
-    # Immich v3 reports duplicates from the upload response after receiving the asset.
+    # Immich v4 reports duplicates from the upload response after receiving the asset.
     candidate = candidate_factory()
     device_asset_id = build_device_asset_id(candidate)
     summary = SyncSummary()
@@ -597,7 +617,9 @@ def test_upload_candidate_does_not_reupload_malformed_local_record(
     assert "missing Immich asset_id" in upload_state.records[device_asset_id]["last_error"]
 
 
-def test_add_tags_reuses_existing_tags_without_creating(candidate_factory) -> None:
+def test_upload_candidate_reuses_existing_tags_without_creating(
+    tmp_path, steam_root, candidate_factory
+) -> None:
     # Existing Immich tags should be applied without duplicate create attempts.
     candidate = candidate_factory()
     device_asset_id = build_device_asset_id(candidate)
@@ -619,12 +641,9 @@ def test_add_tags_reuses_existing_tags_without_creating(candidate_factory) -> No
         "Steam App/1086940": "tag-app",
     }
 
-    _add_tags(
-        immich_client,
-        upload_state,
-        device_asset_id,
-        "asset-id",
-        candidate,
+    _upload_candidate(
+        candidate, device_asset_id, _config(tmp_path, steam_root), SyncSummary(),
+        immich_client, upload_state,
     )
 
     assert immich_client.created_tags == []
@@ -639,7 +658,7 @@ def test_add_tags_reuses_existing_tags_without_creating(candidate_factory) -> No
 def test_run_uploads_does_not_check_server_existing_assets(
     tmp_path, steam_root, candidate_factory, monkeypatch, caplog
 ) -> None:
-    # Upload orchestration should rely on local state and v3 upload responses only.
+    # Upload orchestration should rely on local state and v4 upload responses only.
     caplog.set_level(logging.INFO, logger="steam2immich")
     candidate = candidate_factory()
     fake_client = FakeImmichClient()
@@ -727,13 +746,13 @@ def test_run_uploads_completes_new_uploads_before_followups(
             events.append(f"upload:{candidate.chosen_path.stem}")
             return UploadResult(f"asset-{candidate.chosen_path.stem}")
 
-        def add_assets_to_album(self, album_id: str, asset_ids: list[str]) -> None:
+        def add_assets_to_album(self, album_id: str, asset_ids: list[str]) -> dict[str, str]:
             events.append(f"album:{','.join(asset_ids)}")
-            super().add_assets_to_album(album_id, asset_ids)
+            return super().add_assets_to_album(album_id, asset_ids)
 
-        def tag_assets(self, tag_id: str, asset_ids: list[str]) -> None:
+        def tag_assets(self, tag_id: str, asset_ids: list[str]) -> dict[str, str]:
             events.append(f"tag:{','.join(asset_ids)}")
-            super().tag_assets(tag_id, asset_ids)
+            return super().tag_assets(tag_id, asset_ids)
 
     candidate_one = candidate_factory(chosen_path=tmp_path / "one.png")
     candidate_two = candidate_factory(chosen_path=tmp_path / "two.png")
@@ -851,10 +870,10 @@ def test_run_uploads_falls_back_when_album_batch_fails(
     state = FakeUploadState()
 
     class AlbumBatchFailsClient(FakeImmichClient):
-        def add_assets_to_album(self, album_id: str, asset_ids: list[str]) -> None:
+        def add_assets_to_album(self, album_id: str, asset_ids: list[str]) -> dict[str, str]:
             if len(asset_ids) > 1:
                 raise ImmichClientError("album batch boom")
-            super().add_assets_to_album(album_id, asset_ids)
+            return super().add_assets_to_album(album_id, asset_ids)
 
     candidate_one = candidate_factory(chosen_path=tmp_path / "one.png")
     candidate_two = candidate_factory(chosen_path=tmp_path / "two.png")
@@ -889,10 +908,10 @@ def test_run_uploads_falls_back_only_for_failed_album_chunk(
             super().__init__()
             self.fallback_album_assets: list[str] = []
 
-        def add_assets_to_album(self, album_id: str, asset_ids: list[str]) -> None:
+        def add_assets_to_album(self, album_id: str, asset_ids: list[str]) -> dict[str, str]:
             if asset_ids == ["asset-3", "asset-4"]:
                 raise ImmichClientError("album chunk boom")
-            super().add_assets_to_album(album_id, asset_ids)
+            return super().add_assets_to_album(album_id, asset_ids)
 
         def add_asset_to_album(self, album_id: str, asset_id: str) -> None:
             self.fallback_album_assets.append(asset_id)
@@ -936,10 +955,10 @@ def test_run_uploads_falls_back_when_tag_batch_fails(
     state = FakeUploadState()
 
     class TagBatchFailsClient(FakeImmichClient):
-        def tag_assets(self, tag_id: str, asset_ids: list[str]) -> None:
+        def tag_assets(self, tag_id: str, asset_ids: list[str]) -> dict[str, str]:
             if len(asset_ids) > 1:
                 raise ImmichClientError("tag batch boom")
-            super().tag_assets(tag_id, asset_ids)
+            return super().tag_assets(tag_id, asset_ids)
 
     candidate_one = candidate_factory(chosen_path=tmp_path / "one.png")
     candidate_two = candidate_factory(chosen_path=tmp_path / "two.png")
@@ -974,10 +993,10 @@ def test_run_uploads_falls_back_only_for_failed_tag_chunk(
             super().__init__()
             self.fallback_tag_assets: list[tuple[str, str]] = []
 
-        def tag_assets(self, tag_id: str, asset_ids: list[str]) -> None:
+        def tag_assets(self, tag_id: str, asset_ids: list[str]) -> dict[str, str]:
             if asset_ids == ["asset-3", "asset-4"]:
                 raise ImmichClientError("tag chunk boom")
-            super().tag_assets(tag_id, asset_ids)
+            return super().tag_assets(tag_id, asset_ids)
 
         def tag_asset(self, tag_id: str, asset_id: str) -> None:
             self.fallback_tag_assets.append((tag_id, asset_id))
@@ -1058,3 +1077,89 @@ def test_run_uploads_batches_existing_incomplete_records_with_new_uploads(
     ]
     assert sorted(state.album_added) == sorted(state.records)
     assert sorted(state.tags_added) == sorted(state.records)
+
+
+@pytest.mark.parametrize("failed_target", ["album", "tag"])
+def test_partial_assignment_retries_only_unconfirmed_ids_and_resumes_from_sqlite(
+    tmp_path, steam_root, candidate_factory, failed_target
+) -> None:
+    config = _config(tmp_path, steam_root, dry_run=False)
+    candidates = [candidate_factory(chosen_path=tmp_path / f"{n}.png") for n in range(5)]
+    local_ids = [build_device_asset_id(candidate) for candidate in candidates]
+    tags = tag_names_for_candidate(candidates[0])
+    path = tmp_path / "upload_state.sqlite"
+    state = UploadState(path)
+    for index, asset_id in enumerate(["complete", "new", "present", "shared"]):
+        state.record(local_ids[index], asset_id, candidates[index], config.single_album_name, tags)
+    state.mark_album_added(local_ids[0])
+    state.mark_tags_added(local_ids[0])
+
+    # The fifth screenshot gets the same remote ID as the fourth on upload.
+    albums = FakeResponse([{"albumName": config.single_album_name, "id": "album"}])
+    tag_list = FakeResponse([{"value": name, "id": f"tag-{i}"} for i, name in enumerate(tags)])
+    success = {"id": "new", "success": True}
+    present = {"id": "present", "success": False, "error": "duplicate"}
+    denied = {"id": "shared", "success": False, "error": "no_permission"}
+    ok = FakeResponse([present, {"id": "shared", "success": True}, success])
+    mixed = FakeResponse([denied, present, success])
+    put_results = [ok, ok, ok, ok]
+    failed_index = 0 if failed_target == "album" else 2
+    put_results[failed_index:failed_index + 1] = [mixed, FakeResponse([denied])]
+    client = ImmichClient("https://immich.example", "key")
+    client.session = FakeSession({
+        "get": [albums, tag_list],
+        "post": [FakeResponse({"id": "shared", "status": "duplicate"})],
+        "put": put_results,
+    })
+
+    assert _run_uploads(candidates, config, SyncSummary(), client) == 0
+    puts = [(url, kw["json"]["ids"]) for method, url, kw in client.session.calls if method == "put"]
+    assert len(puts) == 5
+    retry = puts.pop(failed_index + 1)
+    assert retry == (puts[failed_index][0], ["shared"])
+    assert all(ids == ["new", "present", "shared"] for _, ids in puts)
+
+    records = UploadState(path).records
+    for local_id in local_ids[:3]:
+        assert records[local_id]["album_added"] and records[local_id]["tags_added"]
+    for local_id in local_ids[3:]:
+        assert records[local_id]["asset_id"] == "shared"
+        assert records[local_id]["album_added"] == (failed_target != "album")
+        assert records[local_id]["tags_added"] == (failed_target != "tag")
+        assert "no_permission" in records[local_id]["last_error"]
+
+    # Reopen state with a fresh client. No upload or completed target should be retried.
+    client = ImmichClient("https://immich.example", "key")
+    already_applied = FakeResponse([{"id": "shared", "success": False, "error": "duplicate"}])
+    applied = FakeResponse([{"id": "shared", "success": True}])
+    client.session = FakeSession({
+        "get": [albums if failed_target == "album" else tag_list],
+        "put": [applied] if failed_target == "album" else [already_applied, applied, already_applied],
+    })
+    assert _run_uploads(candidates, config, SyncSummary(), client) == 0
+    assert all(not remaining for remaining in client.session.responses.values())
+    for method, _, kwargs in client.session.calls:
+        if method == "put":
+            assert kwargs["json"] == {"ids": ["shared"]}
+    for record in UploadState(path).records.values():
+        assert record["album_added"] and record["tags_added"]
+        assert record["last_error"] is None
+
+
+def test_unconfirmed_tag_creation_leaves_tags_pending(tmp_path, steam_root, candidate_factory):
+    candidate = candidate_factory()
+    state = FakeUploadState()
+    client = ImmichClient("https://immich.example", "key")
+    client.session = FakeSession({
+        "post": [FakeResponse({"id": "asset", "status": "created"})],
+        "get": [
+            FakeResponse([{"albumName": "Steam Screenshots", "id": "album"}]),
+            FakeResponse([]),
+        ],
+        "put": [FakeResponse([{"id": "asset", "success": True}])] + [FakeResponse([])] * 6,
+    })
+    local_id = build_device_asset_id(candidate)
+    _upload_candidate(candidate, local_id, _config(tmp_path, steam_root), SyncSummary(), client, state)
+    assert state.records[local_id]["album_added"]
+    assert not state.records[local_id]["tags_added"]
+    assert "ID for tag" in state.records[local_id]["last_error"]
