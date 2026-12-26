@@ -2,6 +2,7 @@ from datetime import datetime
 import logging
 
 import pytest
+import requests
 from conftest import FakeResponse, FakeSession
 
 from steam2immich.immich_client import (
@@ -56,15 +57,18 @@ def test_get_or_create_tag_creates_missing_tag() -> None:
     session = FakeSession(
         {
             "get": [FakeResponse([])],
-            "post": [FakeResponse({"id": "tag-id"})],
-            "put": [],
+            "put": [FakeResponse([{"id": "tag-id", "value": "Steam App/1086940"}])],
         }
     )
     client = _client_with_session(session)
 
-    assert client.get_or_create_tag("Steam") == "tag-id"
-    assert client.get_or_create_tag("Steam") == "tag-id"
-    assert [call[0] for call in session.calls] == ["get", "post"]
+    assert client.get_or_create_tag("Steam App/1086940") == "tag-id"
+    assert client.get_or_create_tag("Steam App/1086940") == "tag-id"
+    assert session.calls == [
+        ("get", "https://immich.example/api/tags", {"timeout": 5}),
+        ("put", "https://immich.example/api/tags",
+         {"json": {"tags": ["Steam App/1086940"]}, "timeout": 5}),
+    ]
 
 
 def test_get_asset_returns_asset_payload() -> None:
@@ -127,7 +131,7 @@ def test_album_contains_asset_uses_paginated_metadata_search(caplog) -> None:
                     {
                         "assets": {
                             "items": [{"id": "asset-one"}],
-                            "nextPage": "2",
+                            "nextCursor": "opaque+token/==",
                         }
                     }
                 ),
@@ -135,6 +139,7 @@ def test_album_contains_asset_uses_paginated_metadata_search(caplog) -> None:
                     {
                         "assets": {
                             "items": [{"id": "asset-two"}],
+                            "nextCursor": None,
                         }
                     }
                 ),
@@ -151,13 +156,12 @@ def test_album_contains_asset_uses_paginated_metadata_search(caplog) -> None:
         "https://immich.example/api/search/metadata",
     ]
     assert session.calls[1][2]["json"] == {
-        "albumIds": ["album-id"],
-        "page": 1,
+        "filter": {"albumIds": {"any": ["album-id"]}},
         "size": 1000,
     }
     assert session.calls[2][2]["json"] == {
-        "albumIds": ["album-id"],
-        "page": 2,
+        "filter": {"albumIds": {"any": ["album-id"]}},
+        "cursor": "opaque+token/==",
         "size": 1000,
     }
     assert "Loading Immich album membership album_id=album-id" in caplog.text
@@ -166,6 +170,30 @@ def test_album_contains_asset_uses_paginated_metadata_search(caplog) -> None:
         in caplog.text
     )
     assert "Loaded Immich album membership album_id=album-id asset_count=2" in caplog.text
+
+
+@pytest.mark.parametrize("bad_page", [
+    {"items": []},
+    {"items": [], "nextCursor": 2},
+    {"items": [], "nextCursor": ""},
+    {"items": [], "nextCursor": "repeat"},
+    {"items": [{}], "nextCursor": None},
+])
+def test_album_search_never_caches_partial_results(bad_page) -> None:
+    session = FakeSession({
+        "get": [FakeResponse([{"albumName": "Steam", "id": "a"}])],
+        "post": [
+            FakeResponse({"assets": {"items": [{"id": "first"}], "nextCursor": "repeat"}}),
+            FakeResponse({"assets": bad_page}),
+            FakeResponse({"assets": {"items": [{"id": "last"}], "nextCursor": None}}),
+        ],
+    })
+    client = _client_with_session(session)
+
+    with pytest.raises(ImmichClientError):
+        client.album_contains_asset("Steam", "last")
+    assert client.album_contains_asset("Steam", "last")
+    assert "cursor" not in session.calls[-1][2]["json"]
 
 
 def test_album_contains_asset_reuses_album_membership_cache() -> None:
@@ -177,6 +205,7 @@ def test_album_contains_asset_reuses_album_membership_cache() -> None:
                     {
                         "assets": {
                             "items": [{"id": "asset-id"}],
+                            "nextCursor": None,
                         }
                     }
                 ),
@@ -208,10 +237,14 @@ def test_album_contains_asset_returns_false_when_album_is_missing() -> None:
 
 
 def test_add_assets_to_album_sends_multiple_ids() -> None:
-    session = FakeSession({"get": [], "post": [], "put": [FakeResponse({})]})
+    results = [
+        {"id": "asset-2", "success": False, "error": "duplicate"},
+        {"id": "asset-1", "success": True},
+    ]
+    session = FakeSession({"put": [FakeResponse(results)]})
     client = _client_with_session(session)
 
-    client.add_assets_to_album("album-id", ["asset-1", "asset-2"])
+    assert client.add_assets_to_album("album-id", ["asset-1", "asset-2"]) == {}
 
     assert session.calls == [
         (
@@ -223,7 +256,7 @@ def test_add_assets_to_album_sends_multiple_ids() -> None:
 
 
 def test_add_asset_to_album_wraps_single_id() -> None:
-    session = FakeSession({"get": [], "post": [], "put": [FakeResponse({})]})
+    session = FakeSession({"put": [FakeResponse([{"id": "asset-1", "success": True}])]})
     client = _client_with_session(session)
 
     client.add_asset_to_album("album-id", "asset-1")
@@ -245,10 +278,14 @@ def test_asset_has_tags_matches_hierarchical_tag_paths() -> None:
 
 
 def test_tag_assets_sends_multiple_ids() -> None:
-    session = FakeSession({"get": [], "post": [], "put": [FakeResponse({})]})
+    results = [
+        {"id": "asset-2", "success": False, "error": "duplicate"},
+        {"id": "asset-1", "success": True},
+    ]
+    session = FakeSession({"put": [FakeResponse(results)]})
     client = _client_with_session(session)
 
-    client.tag_assets("tag-id", ["asset-1", "asset-2"])
+    assert client.tag_assets("tag-id", ["asset-1", "asset-2"]) == {}
 
     assert session.calls == [
         (
@@ -260,7 +297,7 @@ def test_tag_assets_sends_multiple_ids() -> None:
 
 
 def test_tag_asset_wraps_single_id() -> None:
-    session = FakeSession({"get": [], "post": [], "put": [FakeResponse({})]})
+    session = FakeSession({"put": [FakeResponse([{"id": "asset-1", "success": True}])]})
     client = _client_with_session(session)
 
     client.tag_asset("tag-id", "asset-1")
@@ -295,79 +332,119 @@ def test_get_tag_matches_hierarchical_tag_path() -> None:
     assert [call[0] for call in session.calls] == ["get"]
 
 
-def test_create_tag_recovers_when_immich_reports_existing_tag() -> None:
-    # If a create races or lookup missed the response shape, refresh and reuse the existing tag.
+def test_nested_tag_does_not_match_root_during_lookup_or_audit() -> None:
+    tag = {"name": "Steam", "value": "Other/Steam", "id": "nested"}
+    client = _client_with_session(FakeSession({"get": [FakeResponse([tag])]}))
+
+    assert client.get_tag("Other/Steam") == "nested"
+    assert client.get_tag("Steam") is None
+    assert not client.asset_has_tags({"tags": [tag]}, ["Steam"])
+
+
+@pytest.mark.parametrize("payload", [
+    {}, [], [{"id": "wrong", "value": "Other/Steam"}], [{"value": "Steam"}],
+])
+def test_tag_upsert_requires_matching_path_and_id(payload) -> None:
+    client = _client_with_session(FakeSession({"put": [FakeResponse(payload)]}))
+    with pytest.raises(ImmichClientError, match="ID for tag"):
+        client.create_tag("Steam")
+
+
+@pytest.mark.parametrize("method", ["tag_assets", "add_assets_to_album"])
+def test_assignment_matches_results_by_id_and_fails_closed(method) -> None:
+    results = [
+        {"id": "denied", "success": False, "error": "no_permission"},
+        {"id": "done", "success": True},
+        {"id": "other", "success": True},
+        {"id": "present", "success": False, "error": "duplicate"},
+        {"id": "bad", "success": "true"},
+        {"id": "conflict", "success": False, "error": "no_permission"},
+        {"id": "conflict", "success": True},
+    ]
+    client = _client_with_session(FakeSession({"put": [FakeResponse(results)]}))
+    ids = ["done", "present", "missing", "denied", "bad", "conflict"]
+    failures = getattr(client, method)("target", ids)
+    assert set(failures) == {"missing", "denied", "bad", "conflict"}
+    assert failures["denied"] == "no_permission"
+
+
+@pytest.mark.parametrize("method", ["tag_asset", "add_asset_to_album"])
+@pytest.mark.parametrize("payload", [
+    [], {}, [{"id": "one", "success": False, "error": "no_permission"}],
+])
+def test_single_retry_requires_confirmation(method, payload) -> None:
+    client = _client_with_session(FakeSession({"put": [FakeResponse(payload)]}))
+    with pytest.raises(ImmichClientError):
+        getattr(client, method)("target", "one")
+
+
+def test_require_v4_accepts_major_version() -> None:
+    # Version validation should allow Immich v4 before upload orchestration begins.
     session = FakeSession(
         {
-            "get": [
-                FakeResponse([]),
-                FakeResponse([{"path": "Steam", "id": "tag-id"}]),
-            ],
-            "post": [
-                FakeResponse(
-                    {"message": "A tag with that name already exists"},
-                    status_code=400,
-                    text='{"message":"A tag with that name already exists"}',
-                )
-            ],
-            "put": [],
-        }
-    )
-    client = _client_with_session(session)
-
-    assert client.get_or_create_tag("Steam") == "tag-id"
-    assert [call[0] for call in session.calls] == ["get", "post", "get"]
-
-
-def test_require_v3_accepts_major_version() -> None:
-    # Version validation should allow Immich v3 before upload orchestration begins.
-    session = FakeSession(
-        {
-            "get": [FakeResponse({"major": 3, "minor": 0, "patch": 0})],
+            "get": [FakeResponse({"major": 4, "minor": 1, "patch": 0, "featureLevel": 1})],
             "post": [],
             "put": [],
         }
     )
     client = _client_with_session(session)
 
-    client.require_v3()
+    client.require_v4()
 
     assert session.calls == [
         ("get", "https://immich.example/api/server/version", {"timeout": 5})
     ]
 
 
-def test_require_v3_accepts_version_string() -> None:
+@pytest.mark.parametrize("payload", [
+    {"version": "v4.0.0"}, {"version": "4.2.1"}, {"major": "4"},
+])
+def test_require_v4_accepts_version_string(payload) -> None:
     # Version validation should tolerate alternate version response shapes.
     session = FakeSession(
-        {"get": [FakeResponse({"version": "v3.0.0"})], "post": [], "put": []}
+        {"get": [FakeResponse(payload)], "post": [], "put": []}
     )
     client = _client_with_session(session)
 
-    client.require_v3()
+    client.require_v4()
 
 
-def test_require_v3_rejects_v2() -> None:
-    # Older Immich servers should fail before any upload work is attempted.
-    session = FakeSession({"get": [FakeResponse({"major": 2})], "post": [], "put": []})
+@pytest.mark.parametrize("major", [2, 3, 5, "3", "5"])
+def test_require_v4_rejects_other_majors(major) -> None:
+    session = FakeSession({"get": [FakeResponse({"major": major})]})
     client = _client_with_session(session)
 
-    with pytest.raises(ImmichClientError, match="requires Immich v3"):
-        client.require_v3()
+    with pytest.raises(ImmichClientError, match="requires Immich v4"):
+        client.require_v4()
 
 
-def test_require_v3_rejects_malformed_payload() -> None:
+@pytest.mark.parametrize("payload", [
+    {"server": "immich"}, {"version": "v4.bad"}, {"version": "vv4.1.2"},
+    {"major": None, "version": "v4.0.0"}, {"major": 4.0},
+])
+def test_require_v4_rejects_malformed_payload(payload) -> None:
     # Unknown version shapes should fail closed.
     session = FakeSession(
-        {"get": [FakeResponse({"server": "immich"})], "post": [], "put": []}
+        {"get": [FakeResponse(payload)], "post": [], "put": []}
     )
     client = _client_with_session(session)
 
-    with pytest.raises(ImmichClientError, match="requires Immich v3"):
-        client.require_v3()
+    with pytest.raises(ImmichClientError, match="requires Immich v4"):
+        client.require_v4()
 
 
-def test_require_v3_rejects_http_error() -> None:
+def test_require_v4_handles_network_failure(monkeypatch) -> None:
+    client = _client_with_session(FakeSession({}))
+
+    def fail(*args, **kwargs):
+        raise requests.Timeout("timeout")
+
+    monkeypatch.setattr(client.session, "get", fail)
+    with pytest.raises(ImmichClientError, match="version request failed"):
+        client.require_v4()
+
+
+def test_require_v4_rejects_http_error() -> None:
     # Version endpoint failures should stop the sync early.
     session = FakeSession(
         {
@@ -379,7 +456,7 @@ def test_require_v3_rejects_http_error() -> None:
     client = _client_with_session(session)
 
     with pytest.raises(ImmichClientError, match="HTTP 500"):
-        client.require_v3()
+        client.require_v4()
 
 
 def test_upload_asset_uses_original_source_read_only(candidate_factory) -> None:
@@ -413,7 +490,7 @@ def test_upload_asset_uses_original_source_read_only(candidate_factory) -> None:
 
 
 def test_upload_asset_marks_duplicate(candidate_factory) -> None:
-    # Immich v3 reports duplicates from the upload response.
+    # Immich v4 reports duplicates from the upload response.
     candidate = candidate_factory()
     session = FakeSession(
         {

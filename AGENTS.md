@@ -1,6 +1,6 @@
 # Steam2Immich
 
-This Python 3.12+ CLI imports Steam screenshots into Immich v3. Start with
+This Python 3.12+ CLI imports Steam screenshots into Immich v4. Start with
 `README.md` for user setup and `steam2immich/sync_service.py::run_sync` for control flow.
 
 ## Protect the user's library
@@ -63,9 +63,10 @@ writes even with `--app-id` or `--limit`, since both filters run after discovery
    matches filename stems, including suffixes after underscores, so an app ID
    prefix can be present. The largest match by byte size wins. An uncompressed
    file alone never creates a candidate.
-5. `report_writer.py` records `chosen_path` for previews. Live runs verify Immich
-   v3 before discovery, then use `immich_client.py` to upload the selected file,
-   assign a single or per-game album, and apply Steam, game, and app ID tags.
+5. `report_writer.py` records `chosen_path` for previews. Live runs require Immich
+   4.x before SQLite access, audit, or discovery. Use `immich_client.py` to upload
+   the selected file, assign an album, and apply Steam, game, and app ID tags.
+   Use `PUT /tags` for full tag paths and match on `value` to avoid leaf name collisions.
 
 ## Preserve safe reruns
 
@@ -76,10 +77,14 @@ writes even with `--app-id` or `--limit`, since both filters run after discovery
   fails, retry the pending work with the stored asset ID on the next run.
 - In `sync_service.py`, parallel workers own their Immich clients. Keep SQLite
   updates on the coordinating thread. Album and tag requests run in batches
-  after uploads, with per-asset retries for failed batches.
+  after uploads. Check each result by asset ID even on HTTP 200. Success and
+  duplicate confirm membership. Retry only unconfirmed IDs individually and
+  apply each outcome to all matching local records for that target.
 - Live `--audit-state` runs `audit_state.py` before discovery. It checks all local
   records, removes entries for missing remote assets, updates completion flags,
   **then continues into the upload flow**. Candidate filters do not limit the audit.
+  For album membership, use `filter.albumIds.any` and follow `assets.nextCursor`
+  until null. Never cache a partial result or infer absence from a failed search.
 
 ## When changing behavior
 

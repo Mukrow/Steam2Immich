@@ -1,6 +1,8 @@
 import logging
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from typing import Literal
 
 from .config import Config
 from .immich_client import (
@@ -47,18 +49,6 @@ class PendingFollowup:
     asset_id: str
     album_name: str
     tag_names: list[str]
-    candidate: ScreenshotCandidate
-
-
-def _followup_chunks(
-    pending_followups: list[PendingFollowup],
-) -> list[list[PendingFollowup]]:
-    """Split Immich follow-up work into bounded request payloads."""
-
-    return [
-        pending_followups[index : index + FOLLOWUP_BATCH_SIZE]
-        for index in range(0, len(pending_followups), FOLLOWUP_BATCH_SIZE)
-    ]
 
 
 def _should_log_progress(done: int, total: int) -> bool:
@@ -269,7 +259,6 @@ def _prepare_candidate_upload(
                 asset_id=asset_id,
                 album_name=album_name,
                 tag_names=tag_names,
-                candidate=candidate,
             )
             upload_state.save()
             summary.skipped += 1
@@ -445,7 +434,6 @@ def _record_completed_upload(
         asset_id=asset_id,
         album_name=pending_upload.album_name,
         tag_names=pending_upload.tag_names,
-        candidate=candidate,
     )
 
 
@@ -463,201 +451,85 @@ def _complete_batched_followups(
         "Completing Immich album/tag follow-ups for %d asset(s).",
         len(pending_followups),
     )
-    _complete_album_followups(immich_client, upload_state, pending_followups)
-    _complete_tag_followups(immich_client, upload_state, pending_followups)
+    by_album: dict[str, list[PendingFollowup]] = {}
+    by_tag: dict[str, list[PendingFollowup]] = {}
+    remaining_tags: dict[str, set[str]] = {}
+    for followup in pending_followups:
+        if upload_state.needs_album(followup.device_asset_id):
+            by_album.setdefault(followup.album_name, []).append(followup)
+        if upload_state.needs_tags(followup.device_asset_id):
+            remaining_tags[followup.device_asset_id] = set(followup.tag_names)
+            for name in followup.tag_names:
+                by_tag.setdefault(name, []).append(followup)
+
+    for name, followups in by_album.items():
+        for device_id in _assign_followups("album", name, followups, immich_client, upload_state):
+            upload_state.mark_album_added(device_id)
+
+    for name, followups in by_tag.items():
+        for device_id in _assign_followups("tag", name, followups, immich_client, upload_state):
+            remaining_tags[device_id].discard(name)
+
+    for device_id, missing in remaining_tags.items():
+        if not missing:
+            upload_state.mark_tags_added(device_id)
+    upload_state.save()
 
 
-def _complete_album_followups(
+def _assign_followups(
+    kind: Literal["album", "tag"],
+    name: str,
+    followups: list[PendingFollowup],
     immich_client: ImmichClient,
     upload_state: UploadState,
-    pending_followups: list[PendingFollowup],
-) -> None:
-    """Complete pending album follow-ups grouped by album."""
+) -> Iterator[str]:
+    """Yield the local IDs confirmed for one album or tag, retrying failures once."""
 
-    followups_by_album: dict[str, list[PendingFollowup]] = {}
-    for pending_followup in pending_followups:
-        if upload_state.needs_album(pending_followup.device_asset_id):
-            followups_by_album.setdefault(
-                pending_followup.album_name,
-                [],
-            ).append(pending_followup)
+    if kind == "album":
+        resolve = immich_client.get_or_create_album
+        assign_batch = immich_client.add_assets_to_album
+        assign_one = immich_client.add_asset_to_album
+    else:
+        resolve = immich_client.get_or_create_tag
+        assign_batch = immich_client.tag_assets
+        assign_one = immich_client.tag_asset
 
-    for album_name, album_followups in followups_by_album.items():
+    # Duplicate uploads can give distinct local screenshots the same Immich ID.
+    local_ids: dict[str, list[str]] = {}
+    for followup in followups:
+        local_ids.setdefault(followup.asset_id, []).append(followup.device_asset_id)
+
+    asset_ids = list(local_ids)
+    total = (len(asset_ids) + FOLLOWUP_BATCH_SIZE - 1) // FOLLOWUP_BATCH_SIZE
+    for start in range(0, len(asset_ids), FOLLOWUP_BATCH_SIZE):
+        chunk = asset_ids[start : start + FOLLOWUP_BATCH_SIZE]
         try:
-            album_id = immich_client.get_or_create_album(album_name)
+            target_id = resolve(name)
+            failures = assign_batch(target_id, chunk)
         except ImmichClientError as error:
-            logger.warning(
-                "Could not resolve album %s for %d asset(s): %s",
-                album_name,
-                len(album_followups),
-                error,
-            )
-            for pending_followup in album_followups:
-                _add_to_album(
-                    immich_client,
-                    upload_state,
-                    pending_followup.device_asset_id,
-                    pending_followup.asset_id,
-                    album_name,
-                )
-            continue
+            logger.warning("Could not batch assign %s %s: %s", kind, name, error)
+            failures = dict.fromkeys(chunk, str(error))
 
-        album_chunks = _followup_chunks(album_followups)
-        for chunk_index, album_chunk in enumerate(album_chunks, start=1):
-            try:
-                immich_client.add_assets_to_album(
-                    album_id,
-                    [pending_followup.asset_id for pending_followup in album_chunk],
-                )
-                for pending_followup in album_chunk:
-                    upload_state.mark_album_added(pending_followup.device_asset_id)
-                upload_state.save()
-            except ImmichClientError as error:
-                logger.warning(
-                    "Could not batch add %d asset(s) to album %s: %s",
-                    len(album_chunk),
-                    album_name,
-                    error,
-                )
-                for pending_followup in album_chunk:
-                    _add_to_album(
-                        immich_client,
-                        upload_state,
-                        pending_followup.device_asset_id,
-                        pending_followup.asset_id,
-                        album_name,
-                    )
-            finally:
-                _log_album_followup_progress(album_name, chunk_index, len(album_chunks))
+        for asset_id in chunk:
+            if asset_id in failures:
+                try:
+                    assign_one(resolve(name), asset_id)
+                except ImmichClientError as error:
+                    logger.warning("Could not assign %s %s to %s: %s", kind, name, asset_id, error)
+                    prefix = "album" if kind == "album" else "tags"
+                    for device_id in local_ids[asset_id]:
+                        upload_state.record_error(device_id, f"{prefix}: {error}")
+                    continue
+            yield from local_ids[asset_id]
 
-
-def _log_album_followup_progress(
-    album_name: str, processed_chunks: int, total_chunks: int
-) -> None:
-    if _should_log_progress(processed_chunks, total_chunks):
-        logger.info(
-            "Album follow-up progress for %s: %d/%d chunk(s) processed",
-            album_name,
-            processed_chunks,
-            total_chunks,
-        )
-
-
-def _complete_tag_followups(
-    immich_client: ImmichClient,
-    upload_state: UploadState,
-    pending_followups: list[PendingFollowup],
-) -> None:
-    """Complete pending tag follow-ups grouped by tag name."""
-
-    needed_followups = [
-        pending_followup
-        for pending_followup in pending_followups
-        if upload_state.needs_tags(pending_followup.device_asset_id)
-    ]
-    successful_tag_names_by_device_asset_id = {
-        pending_followup.device_asset_id: set() for pending_followup in needed_followups
-    }
-
-    followups_by_tag: dict[str, list[PendingFollowup]] = {}
-    for pending_followup in needed_followups:
-        for tag_name in pending_followup.tag_names:
-            followups_by_tag.setdefault(tag_name, []).append(pending_followup)
-
-    for tag_name, tag_followups in followups_by_tag.items():
-        try:
-            tag_id = immich_client.get_tag(tag_name)
-            if tag_id is None:
-                tag_id = immich_client.create_tag(tag_name)
-        except ImmichClientError as error:
-            logger.warning(
-                "Could not resolve tag %s for %d asset(s): %s",
-                tag_name,
-                len(tag_followups),
-                error,
-            )
-            _complete_tag_followup_fallback(
-                immich_client,
-                upload_state,
-                tag_name,
-                tag_followups,
-                successful_tag_names_by_device_asset_id,
-            )
-            continue
-
-        tag_chunks = _followup_chunks(tag_followups)
-        for chunk_index, tag_chunk in enumerate(tag_chunks, start=1):
-            try:
-                immich_client.tag_assets(
-                    tag_id,
-                    [pending_followup.asset_id for pending_followup in tag_chunk],
-                )
-                for pending_followup in tag_chunk:
-                    successful_tag_names_by_device_asset_id[
-                        pending_followup.device_asset_id
-                    ].add(tag_name)
-            except ImmichClientError as error:
-                logger.warning(
-                    "Could not batch apply tag %s to %d asset(s): %s",
-                    tag_name,
-                    len(tag_chunk),
-                    error,
-                )
-                _complete_tag_followup_fallback(
-                    immich_client,
-                    upload_state,
-                    tag_name,
-                    tag_chunk,
-                    successful_tag_names_by_device_asset_id,
-                )
-            finally:
-                _log_tag_followup_progress(tag_name, chunk_index, len(tag_chunks))
-
-    for pending_followup in needed_followups:
-        successful_tag_names = successful_tag_names_by_device_asset_id[
-            pending_followup.device_asset_id
-        ]
-        if all(tag_name in successful_tag_names for tag_name in pending_followup.tag_names):
-            upload_state.mark_tags_added(pending_followup.device_asset_id)
-            upload_state.save()
-
-
-def _log_tag_followup_progress(tag_name: str, processed_chunks: int, total_chunks: int) -> None:
-    if _should_log_progress(processed_chunks, total_chunks):
-        logger.info(
-            "Tag follow-up progress for %s: %d/%d chunk(s) processed",
-            tag_name,
-            processed_chunks,
-            total_chunks,
-        )
-
-
-def _complete_tag_followup_fallback(
-    immich_client: ImmichClient,
-    upload_state: UploadState,
-    tag_name: str,
-    tag_followups: list[PendingFollowup],
-    successful_tag_names_by_device_asset_id: dict[str, set[str]],
-) -> None:
-    """Retry one failed tag batch per asset."""
-
-    for pending_followup in tag_followups:
-        try:
-            tag_id = immich_client.get_tag(tag_name)
-            if tag_id is None:
-                tag_id = immich_client.create_tag(tag_name)
-            immich_client.tag_asset(tag_id, pending_followup.asset_id)
-            successful_tag_names_by_device_asset_id[
-                pending_followup.device_asset_id
-            ].add(tag_name)
-        except ImmichClientError as error:
-            upload_state.record_error(pending_followup.device_asset_id, f"tags: {error}")
-            upload_state.save()
-            logger.warning(
-                "Uploaded asset %s, but could not tag it with %s: %s",
-                pending_followup.asset_id,
-                tag_name,
-                error,
+        processed = start // FOLLOWUP_BATCH_SIZE + 1
+        if _should_log_progress(processed, total):
+            logger.info(
+                "%s follow-up progress for %s: %d/%d chunk(s) processed",
+                kind.capitalize(),
+                name,
+                processed,
+                total,
             )
 
 
@@ -673,77 +545,12 @@ def _build_verified_immich_client(config: Config) -> ImmichClient | None:
 
     try:
         immich_client = ImmichClient(config.immich_base_url, config.immich_api_key)
-        immich_client.require_v3()
+        immich_client.require_v4()
     except ImmichClientError as error:
-        logger.error("Could not verify Immich v3 server: %s", error)
+        logger.error("Could not verify Immich v4 server: %s", error)
         return None
 
     return immich_client
-
-
-def _add_to_album(
-    immich_client: ImmichClient,
-    upload_state: UploadState,
-    device_asset_id: str,
-    asset_id: str,
-    album_name: str,
-) -> None:
-    """Add one uploaded asset to its target album and record completion."""
-
-    try:
-        album_id = immich_client.get_or_create_album(album_name)
-        immich_client.add_asset_to_album(album_id, asset_id)
-        upload_state.mark_album_added(device_asset_id)
-        upload_state.save()
-    except ImmichClientError as error:
-        upload_state.record_error(device_asset_id, f"album: {error}")
-        upload_state.save()
-        logger.warning(
-            "Uploaded asset %s, but could not add it to album %s: %s",
-            asset_id,
-            album_name,
-            error,
-        )
-
-
-def _complete_followups(
-    immich_client: ImmichClient,
-    upload_state: UploadState,
-    device_asset_id: str,
-    asset_id: str,
-    album_name: str,
-    candidate: ScreenshotCandidate,
-) -> None:
-    """Retry any incomplete Immich follow-ups for one uploaded asset."""
-
-    if upload_state.needs_album(device_asset_id):
-        _add_to_album(immich_client, upload_state, device_asset_id, asset_id, album_name)
-
-    if upload_state.needs_tags(device_asset_id):
-        _add_tags(immich_client, upload_state, device_asset_id, asset_id, candidate)
-
-
-def _add_tags(
-    immich_client: ImmichClient,
-    upload_state: UploadState,
-    device_asset_id: str,
-    asset_id: str,
-    candidate: ScreenshotCandidate,
-) -> None:
-    """Apply Steam-related Immich tags to one uploaded asset."""
-
-    try:
-        for tag_name in tag_names_for_candidate(candidate):
-            tag_id = immich_client.get_tag(tag_name)
-            if tag_id is None:
-                tag_id = immich_client.create_tag(tag_name)
-            immich_client.tag_asset(tag_id, asset_id)
-        upload_state.mark_tags_added(device_asset_id)
-        upload_state.save()
-    except ImmichClientError as error:
-        upload_state.record_error(device_asset_id, f"tags: {error}")
-        upload_state.save()
-        logger.warning("Uploaded asset %s, but could not tag it: %s", asset_id, error)
 
 
 def print_summary(summary: SyncSummary) -> None:
